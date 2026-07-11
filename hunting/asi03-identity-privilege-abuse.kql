@@ -2,10 +2,10 @@
 // OWASP Agentic Top 10: ASI03 (Identity & Privilege Abuse)
 // MITRE ATT&CK: T1078.004 (Valid Accounts: Cloud Accounts)
 //
-// Hunts for MCP-associated managed identities that have been granted
-// high-privilege role assignments (Owner, Contributor, User Access Admin)
-// or that access resources across multiple subscriptions or resource groups,
-// indicating excessive privilege scope.
+// Hunts for MCP-associated identities with unusually broad activity and
+// correlates whether the same identity performed recent role-assignment
+// changes. AzureActivity alone does not provide a complete effective-RBAC
+// inventory, so validate any result against Azure Resource Graph / Entra ID.
 let mcp_keywords = dynamic(["mcp", "model-context-protocol", "azure-mcp"]);
 let high_priv_roles = dynamic([
     "Owner",
@@ -28,28 +28,39 @@ let mcp_breadth =
         ResourceGroups = make_set(ResourceGroup, 10),
         Operations = make_set(OperationNameValue, 10)
       by Caller;
-// Cross-reference with role assignments
-let role_assignments =
+// Correlate identities that performed role-assignment changes. Role display
+// names are not guaranteed to be present in AzureActivity, so name matches are
+// supporting context rather than proof of an effective role assignment.
+let role_assignment_changes =
     AzureActivity
     | where TimeGenerated > ago(90d)
     | where OperationNameValue == "Microsoft.Authorization/roleAssignments/write"
     | where ActivityStatusValue == "Success"
-    | where Properties_d has_any (mcp_keywords)
-    | extend RoleDefinition = tostring(parse_json(Properties_d).requestbody)
-    | where RoleDefinition has_any (high_priv_roles)
-    | project
-        TimeGenerated,
-        Caller,
-        GrantedTo = Properties_d,
-        ResourceId = _ResourceId;
+    | where Caller has_any (mcp_keywords)
+        or Properties_d has_any (mcp_keywords)
+    | extend RoleAssignmentDetails = tostring(Properties_d)
+    | summarize
+        RoleAssignmentChanges = count(),
+        HighPrivilegeRoleMentions = countif(RoleAssignmentDetails has_any (high_priv_roles)),
+        RoleAssignmentScopes = make_set(_ResourceId, 10)
+      by Caller;
 mcp_breadth
-| where UniqueResourceGroups > 2 or UniqueOperations > 10
+| join kind=leftouter role_assignment_changes on Caller
+| extend
+    RoleAssignmentChanges = coalesce(RoleAssignmentChanges, 0),
+    HighPrivilegeRoleMentions = coalesce(HighPrivilegeRoleMentions, 0)
+| where UniqueResourceGroups > 2
+    or UniqueOperations > 10
+    or RoleAssignmentChanges > 0
 | project
     Caller,
     UniqueResourceGroups,
     UniqueOperations,
     TotalOperations,
     ResourceGroups,
-    Operations
+    Operations,
+    RoleAssignmentChanges,
+    HighPrivilegeRoleMentions,
+    RoleAssignmentScopes
 | sort by UniqueResourceGroups desc
 | extend OWASP_Risk = "ASI03 - Identity & Privilege Abuse"

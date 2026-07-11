@@ -2,7 +2,11 @@
 
 Sentinel detection lab for **MCP (Model Context Protocol) attack chains**: SSRF token theft ([CVE-2026-26118](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-26118)), tool poisoning, cross-server data exfiltration, and identity post-exploitation. Maps detections to the [OWASP Top 10 for Agentic Applications (2026)](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/).
 
-**Blog post:** [Detecting MCP Attack Chains with Microsoft Sentinel](https://nineliveszerotrust.com/blog/mcp-attack-detection-sentinel/)
+**Related article:** [Sentinel MCP Server: Securing Your SOC's New AI Attack Surface](https://nineliveszerotrust.com/blog/sentinel-mcp-server-security/)
+
+## Verification status
+
+**Last reviewed: 2026-07-10 — statically verified; Azure deployment not re-run.** All JSON files parse, PowerShell scripts parse under PowerShell 7.3+, the seven saved-search aliases are Azure-safe, resource identifiers are deterministic for idempotent redeployment, and the workbook/rule/query references were cross-checked. KQL execution and live Defender/Sentinel deployment still require the tables and permissions in your tenant; the review does not claim a live production validation.
 
 ## What Gets Deployed
 
@@ -34,13 +38,13 @@ Sentinel detection lab for **MCP (Model Context Protocol) attack chains**: SSRF 
 
 ```powershell
 # Deploy analytics rules + hunting queries + workbook
-./scripts/Deploy-Lab.ps1 \
-    -ResourceGroup "rg-sentinel-lab" \
+./scripts/Deploy-Lab.ps1 `
+    -ResourceGroup "rg-sentinel-lab" `
     -WorkspaceName "law-sentinel-lab"
 
 # Validate deployment
-./scripts/Test-MCPDetections.ps1 \
-    -ResourceGroup "rg-sentinel-lab" \
+./scripts/Test-MCPDetections.ps1 `
+    -ResourceGroup "rg-sentinel-lab" `
     -WorkspaceName "law-sentinel-lab"
 ```
 
@@ -49,8 +53,12 @@ Sentinel detection lab for **MCP (Model Context Protocol) attack chains**: SSRF 
 - Azure subscription with Microsoft Sentinel enabled
 - Entra ID diagnostic settings: `AuditLogs`, `ServicePrincipalSignInLogs`, `ManagedIdentitySignInLogs`
 - Azure Activity Log connector enabled in Sentinel
-- PowerShell 7.0+ with Azure CLI
-- Roles: Microsoft Sentinel Contributor, Security Reader
+- PowerShell 7.3+ with Azure CLI and the Sentinel extension: `az extension add --name sentinel`
+- Deployment identity authenticated with `az login`
+- **Microsoft Sentinel Contributor** on the Sentinel resource group for analytics content
+- **Log Analytics Contributor** on the workspace for saved searches, plus **Workbook Contributor** on the resource group for the workbook
+
+The deploy script is a high-impact PowerShell operation and asks for confirmation. Review the target subscription, resource group, and workspace printed by the script before approving. Use `-WhatIf` to preview the single scoped operation without writing resources. For an intentional noninteractive lab deployment, add `-Confirm:$false`.
 
 ## Data Sources
 
@@ -60,14 +68,29 @@ Sentinel detection lab for **MCP (Model Context Protocol) attack chains**: SSRF 
 | `AADServicePrincipalSignInLogs` | Monitor MCP service principal authentication patterns |
 | `AzureActivity` | Track MCP resource operations, deployments, configuration changes |
 
+These detections are hypotheses driven by naming and activity patterns. They do not inspect MCP protocol traffic, prove SSRF exploitation, or replace effective-RBAC review. Tune `mcp_keywords`, thresholds, and baselines to your own naming conventions before enabling this content in a production SOC.
+
+## Cost and operational impact
+
+The repository creates Sentinel analytics rules, Log Analytics saved searches, and a shared workbook; it does not create a workspace. Query execution, data retention, Sentinel ingestion, and incidents produced by enabled rules can incur charges under the target workspace's plan. Deploy into a lab workspace first. The rules are prefixed `LAB -` but are enabled after deployment and can create incidents when their KQL matches.
+
 ## Cleanup
 
 ```powershell
-./scripts/Deploy-Lab.ps1 \
-    -ResourceGroup "rg-sentinel-lab" \
-    -WorkspaceName "law-sentinel-lab" \
+./scripts/Deploy-Lab.ps1 `
+    -ResourceGroup "rg-sentinel-lab" `
+    -WorkspaceName "law-sentinel-lab" `
     -Destroy
 ```
+
+Cleanup removes only the exact analytics-rule IDs/display names, saved-search names/category, deterministic workbook ID, and legacy random workbook prefix created by this lab. It does not delete the workspace, source data, connectors, unrelated content, or incidents already created from earlier rule matches.
+
+## Troubleshooting
+
+- `az sentinel` is unknown: install or update the extension with `az extension add --name sentinel --upgrade`.
+- A rule fails validation: confirm the required table is present and that its schema matches the query; diagnostic-table enablement and ingestion can lag.
+- A workbook deploy fails: verify **Workbook Contributor** at the containing resource group and that the selected Azure region supports shared workbooks.
+- Re-running the deployment updates the same deterministic lab resources instead of creating duplicates. On the first upgraded run, each deterministic rule is created before exact-display-name legacy duplicates are removed, and old `mcp-security-posture-*` random-name workbooks are migrated away.
 
 ## References
 
