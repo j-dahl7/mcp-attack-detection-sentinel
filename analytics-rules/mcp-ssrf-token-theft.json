@@ -1,11 +1,11 @@
 {
   "kind": "Scheduled",
   "properties": {
-    "displayName": "LAB - MCP Server SSRF Token Theft (CVE-2026-26118)",
-    "description": "Detects when a managed identity associated with an Azure MCP Server acquires tokens for resources outside its baseline access pattern. This maps to CVE-2026-26118, where an attacker sends a crafted URL as an MCP tool parameter, causing the server to make an outbound SSRF request that leaks its managed identity token.\n\nOWASP Agentic: ASI03 (Identity & Privilege Abuse)\nMITRE ATT&CK: T1550.001 (Application Access Token), T1557 (Adversary-in-the-Middle)",
+    "displayName": "LAB - MCP SSRF-Informed Identity Access Anomaly (CVE-2026-26118)",
+    "description": "Detects first-time resource access by service principals whose names match MCP-related keywords. This is a behavior-based anomaly heuristic informed by CVE-2026-26118; it does not observe the SSRF request, prove exploitation, or prove token theft. Validate identity naming, resource baselines, and tenant schemas before use.\n\nOWASP Agentic: ASI03 (Identity & Privilege Abuse)\nMITRE ATT&CK: T1078.004 (Valid Accounts: Cloud Accounts)",
     "severity": "High",
     "enabled": true,
-    "query": "let lookback = 14d;\nlet detection_window = 1d;\nlet mcp_identity_patterns = dynamic([\"mcp\", \"model-context-protocol\", \"azure-mcp\"]);\n// Baseline: resources normally accessed by MCP-associated managed identities\nlet baseline_access =\n    AADServicePrincipalSignInLogs\n    | where TimeGenerated between (ago(lookback) .. ago(detection_window))\n    | where ServicePrincipalName has_any (mcp_identity_patterns)\n        or Identity has_any (mcp_identity_patterns)\n    | summarize BaselineResources = make_set(ResourceIdentity) by ServicePrincipalId, ServicePrincipalName;\n// Detect first-time resource access within the detection window\nAADServicePrincipalSignInLogs\n| where TimeGenerated > ago(detection_window)\n| where ServicePrincipalName has_any (mcp_identity_patterns)\n    or Identity has_any (mcp_identity_patterns)\n| join kind=leftouter baseline_access on ServicePrincipalId\n| where BaselineResources !has ResourceIdentity or isempty(BaselineResources)\n| project\n    TimeGenerated,\n    ServicePrincipalName,\n    ServicePrincipalId,\n    ResourceIdentity,\n    ResourceDisplayName,\n    IPAddress,\n    Location,\n    ResultType,\n    ConditionalAccessStatus\n| extend\n    AccountName = ServicePrincipalName,\n    IP = IPAddress",
+    "query": "let lookback = 14d;\nlet detection_window = 1d;\nlet mcp_identity_patterns = dynamic([\"mcp\", \"model-context-protocol\", \"azure-mcp\"]);\n// Baseline: resources normally accessed by MCP-associated managed identities\nlet baseline_access =\n    AADServicePrincipalSignInLogs\n    | where TimeGenerated between (ago(lookback) .. ago(detection_window))\n    | where ServicePrincipalName has_any (mcp_identity_patterns)\n        or Identity has_any (mcp_identity_patterns)\n    | summarize BaselineResources = make_set(ResourceIdentity) by ServicePrincipalId, ServicePrincipalName;\n// Detect first-time resource access within the detection window\nAADServicePrincipalSignInLogs\n| where TimeGenerated > ago(detection_window)\n| where ServicePrincipalName has_any (mcp_identity_patterns)\n    or Identity has_any (mcp_identity_patterns)\n| join kind=leftouter baseline_access on ServicePrincipalId\n| where isempty(BaselineResources) or not(set_has_element(BaselineResources, ResourceIdentity))\n| project\n    TimeGenerated,\n    ServicePrincipalName,\n    ServicePrincipalId,\n    ResourceIdentity,\n    ResourceDisplayName,\n    IPAddress,\n    Location,\n    ResultType,\n    ConditionalAccessStatus\n| extend\n    AccountName = ServicePrincipalName,\n    IP = IPAddress",
     "queryFrequency": "PT1H",
     "queryPeriod": "P14D",
     "triggerOperator": "GreaterThan",
@@ -13,11 +13,11 @@
     "suppressionDuration": "PT5H",
     "suppressionEnabled": false,
     "tactics": [
-      "CredentialAccess",
-      "LateralMovement"
+      "DefenseEvasion",
+      "Persistence"
     ],
     "techniques": [
-      "T1557"
+      "T1078"
     ],
     "entityMappings": [
       {

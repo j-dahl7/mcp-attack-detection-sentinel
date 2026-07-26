@@ -1,14 +1,16 @@
-# MCP Attack Detection — Sentinel Lab
+# MCP Attack Detection — Sentinel Research Lab
 
-Sentinel detection lab for **MCP (Model Context Protocol) attack chains**: SSRF token theft ([CVE-2026-26118](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-26118)), tool poisoning, cross-server data exfiltration, and identity post-exploitation. Maps detections to the [OWASP Top 10 for Agentic Applications (2026)](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/).
+Sentinel detection research for **MCP (Model Context Protocol) attack patterns**: unusual identity access after an MCP-related event, tool-definition mutation, cross-resource access, and possible post-exploitation behavior. The rules map to the [OWASP Top 10 for Agentic Applications (2026)](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/).
 
-**Blog post:** [Detecting MCP Attack Chains with Microsoft Sentinel](https://nineliveszerotrust.com/blog/mcp-attack-detection-sentinel/)
+> **Publication status:** this repository does not currently have a published Nine Lives companion article and is intentionally not listed in the website's Labs catalog. It remains a standalone research fixture.
+
+The CVE-2026-26118 rule is a behavior-based heuristic informed by the Azure MCP Server SSRF disclosure. It does **not** prove that the CVE was exploited or that a token was stolen. Microsoft describes the issue as SSRF that can let an authorized network attacker elevate privilege; affected package ranges and the vendor advisory are recorded by [NIST NVD](https://nvd.nist.gov/vuln/detail/CVE-2026-26118).
 
 ## What Gets Deployed
 
 | Resource | Type | OWASP Agentic |
 |----------|------|---------------|
-| LAB - MCP Server SSRF Token Theft (CVE-2026-26118) | Analytics Rule (High) | ASI03 |
+| LAB - MCP SSRF-Informed Identity Access Anomaly (CVE-2026-26118) | Behavioral analytics rule (High) | ASI03 |
 | LAB - MCP Tool Definition Mutation (Rug Pull Detection) | Analytics Rule (High) | ASI01, ASI04 |
 | LAB - MCP Cross-Server Data Exfiltration Pattern | Analytics Rule (Medium) | ASI02, ASI03 |
 | LAB - Anomalous MCP Tool Invocation Spike | Analytics Rule (Medium) | ASI02 |
@@ -20,27 +22,38 @@ Sentinel detection lab for **MCP (Model Context Protocol) attack chains**: SSRF 
 
 | Technique | ID | Rule / Query |
 |---|---|---|
-| Application Access Token | T1550.001 | SSRF Token Theft |
-| Adversary-in-the-Middle | T1557 | SSRF Token Theft, Inter-Agent Comms |
+| Valid Accounts: Cloud | T1078.004 | Identity Access Anomaly, Post-Exploitation Chain |
+| Adversary-in-the-Middle | T1557 | Inter-Agent Communications hunting query |
 | Supply Chain Compromise | T1195.002 | Tool Definition Mutation, Supply Chain |
 | Data from Cloud Storage | T1530 | Cross-Server Exfiltration |
 | Unsecured Credentials | T1552 | Cross-Server Exfiltration, Post-Exploitation |
 | Cloud API | T1059.009 | Invocation Spike, Code Execution |
-| Valid Accounts: Cloud | T1078.004 | Post-Exploitation Chain |
 | Serverless Execution | T1648 | Code Execution |
 | Stored Data Manipulation | T1565.001 | Memory & Context Poisoning |
 
 ## Quick Start
 
 ```powershell
-# Deploy analytics rules + hunting queries + workbook
-./scripts/Deploy-Lab.ps1 \
-    -ResourceGroup "rg-sentinel-lab" \
+# Review the exact plan. This performs no mutations.
+./scripts/Deploy-Lab.ps1 `
+    -ResourceGroup "rg-sentinel-lab" `
+    -WorkspaceName "law-sentinel-lab" `
+    -WhatIf
+
+# Deploy analytics rules (disabled), hunting queries, and workbook.
+./scripts/Deploy-Lab.ps1 `
+    -ResourceGroup "rg-sentinel-lab" `
     -WorkspaceName "law-sentinel-lab"
 
-# Validate deployment
-./scripts/Test-MCPDetections.ps1 \
-    -ResourceGroup "rg-sentinel-lab" \
+# After reviewing the queries, opt in to enabling the rules.
+./scripts/Deploy-Lab.ps1 `
+    -ResourceGroup "rg-sentinel-lab" `
+    -WorkspaceName "law-sentinel-lab" `
+    -EnableRules
+
+# Validate the exact manifest-owned deployment.
+./scripts/Test-MCPDetections.ps1 `
+    -ResourceGroup "rg-sentinel-lab" `
     -WorkspaceName "law-sentinel-lab"
 ```
 
@@ -50,35 +63,46 @@ Sentinel detection lab for **MCP (Model Context Protocol) attack chains**: SSRF 
 - Entra ID diagnostic settings: `AuditLogs`, `ServicePrincipalSignInLogs`, `ManagedIdentitySignInLogs`
 - Azure Activity Log connector enabled in Sentinel
 - PowerShell 7.0+ with Azure CLI
-- Roles: Microsoft Sentinel Contributor, Security Reader
+- Roles sufficient to manage Sentinel analytics rules, Log Analytics saved searches, and workbooks in the target resource group. Use the narrowest tenant-specific role assignments that satisfy those operations.
+
+## Safety and ownership model
+
+- All rule and workbook IDs are deterministic and scoped to the exact workspace.
+- Deployment writes an owner-only `.mcp-attack-detection-state.json` manifest before the first cloud mutation.
+- Existing resources are preflighted before any write. The script refuses same-ID resources without the expected provenance and never adopts them without its manifest.
+- Analytics rules are deployed disabled unless `-EnableRules` is explicitly supplied.
+- `-WhatIf` performs the same reads and collision checks with zero writes.
+- Cleanup uses only exact IDs from the manifest, validates provenance again, and never searches by display-name prefix, category, or substring.
+- Deployments made with an older version of this repository are not automatically adopted or deleted. Inventory those resources manually before using this version.
 
 ## Data Sources
 
 | Table | Purpose |
 |-------|---------|
-| `AADManagedIdentitySignInLogs` | Detect MCP managed identity token acquisitions (CVE-2026-26118) |
+| `AADManagedIdentitySignInLogs` | Research unusual MCP-named managed-identity access patterns |
 | `AADServicePrincipalSignInLogs` | Monitor MCP service principal authentication patterns |
 | `AzureActivity` | Track MCP resource operations, deployments, configuration changes |
 
 ## Cleanup
 
 ```powershell
-./scripts/Deploy-Lab.ps1 \
-    -ResourceGroup "rg-sentinel-lab" \
-    -WorkspaceName "law-sentinel-lab" \
+./scripts/Deploy-Lab.ps1 `
+    -ResourceGroup "rg-sentinel-lab" `
+    -WorkspaceName "law-sentinel-lab" `
     -Destroy
 ```
 
+Run the same command with `-WhatIf` first to preview the exact deletions. Cleanup fails closed if the manifest is absent, points to another subscription/workspace, or any resource no longer carries this lab's provenance.
+
+## Evidence boundary
+
+These queries are research starting points. They rely on naming heuristics and on tenant-specific Entra and Azure Activity schemas. Validate table availability, field names, baselines, allowlists, query cost, and false-positive behavior in a non-production workspace before enabling them. They provide suspicious-behavior evidence, not exploit attribution.
+
 ## References
 
-- [CVE-2026-26118 — Azure MCP Server SSRF (Tenable)](https://www.tenable.com/blog/microsofts-march-2026-patch-tuesday-addresses-83-cves-cve-2026-21262-cve-2026-26127)
-- [CVE-2026-26118 — Cisco Talos Analysis](https://blog.talosintelligence.com/microsoft-patch-tuesday-march-2026/)
+- [CVE-2026-26118 — Microsoft vendor advisory](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-26118)
+- [CVE-2026-26118 — NIST NVD record and affected versions](https://nvd.nist.gov/vuln/detail/CVE-2026-26118)
 - [OWASP Top 10 for Agentic Applications 2026](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/)
-- [MCP Tool Poisoning — Invariant Labs](https://invariantlabs.ai/blog/mcp-security-notification-tool-poisoning-attacks)
-- [MCP vs A2A Attack Surface — SnailSploit](https://snailsploit.com/ai-security/mcp-vs-a2a-attack-surface/)
-- [MCP Security Guide — Real CVEs](https://www.heyuan110.com/posts/ai/2026-02-23-mcp-security-guide/)
-- [Tool Poisoning Detection — Snyk Labs](https://labs.snyk.io/resources/detect-tool-poisoning-mcp-server-security/)
-- [MCP Tools: Attack Vectors — Elastic Security Labs](https://www.elastic.co/security-labs/mcp-tools-attack-defense-recommendations)
 
 ## License
 
