@@ -83,5 +83,90 @@ class LabContractTests(unittest.TestCase):
         self.assertEqual(guids, set(), f"unexpected literal GUIDs: {sorted(guids)}")
 
 
+class HuntingQueryIntegrityTests(unittest.TestCase):
+    """A hunt must actually use what it defines, and claim only what it queries.
+
+    Both defects these tests cover shipped to main: asi03 defined a
+    role-assignment set and never joined it, and asi07 advertised non-TLS
+    network detection while querying only sign-in logs.
+    """
+
+    #: Tables that would have to appear for a network-traffic claim to be real.
+    NETWORK_TABLES = (
+        "AzureNetworkAnalytics",
+        "AzureDiagnostics",
+        "CommonSecurityLog",
+        "VMConnection",
+        "AZFWNetworkRule",
+        "AZFWApplicationRule",
+        "DeviceNetworkEvents",
+        "W3CIISLog",
+    )
+
+    #: Header phrases that assert network/transport-level visibility.
+    NETWORK_CLAIMS = (
+        "network connection",
+        "network connections",
+        "network traffic",
+        "non-tls",
+        "unencrypted traffic",
+        "packet",
+    )
+
+    def hunting_files(self):
+        files = sorted((ROOT / "hunting").glob("*.kql"))
+        self.assertTrue(files, "no hunting queries found")
+        return files
+
+    @staticmethod
+    def split_header_and_body(text):
+        lines = text.splitlines()
+        header = [line for line in lines if line.strip().startswith("//")]
+        body = [line for line in lines if not line.strip().startswith("//")]
+        return "\n".join(header), "\n".join(body)
+
+    def test_every_let_binding_is_used(self):
+        for path in self.hunting_files():
+            _, body = self.split_header_and_body(path.read_text(encoding="utf-8"))
+            for name in re.findall(r"(?m)^\s*let\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", body):
+                # A binding is used if it is referenced anywhere other than the
+                # single line that declares it.
+                references = len(re.findall(rf"\b{re.escape(name)}\b", body)) - 1
+                self.assertGreater(
+                    references,
+                    0,
+                    f"{path.name}: 'let {name}' is defined but never used, so the "
+                    "query silently ignores the data its header claims to analyze",
+                )
+
+    def test_headers_do_not_claim_untested_network_telemetry(self):
+        for path in self.hunting_files():
+            text = path.read_text(encoding="utf-8")
+            header, body = self.split_header_and_body(text)
+            claims_network = any(claim in header.lower() for claim in self.NETWORK_CLAIMS)
+            if not claims_network:
+                continue
+            queries_network = any(table in body for table in self.NETWORK_TABLES)
+            self.assertTrue(
+                queries_network,
+                f"{path.name}: header claims network-level detection but the query "
+                "reads no network table; scope the header to what it actually proves",
+            )
+
+    def test_asi03_correlates_role_assignment_changes(self):
+        text = (ROOT / "hunting" / "asi03-identity-privilege-abuse.kql").read_text(encoding="utf-8")
+        self.assertIn("role_assignment_changes", text)
+        self.assertIn("join kind=leftouter role_assignment_changes", text)
+        self.assertIn("RoleAssignmentChanges", text)
+        # The header must not overstate AzureActivity as an effective-RBAC source.
+        self.assertIn("does not provide a complete effective-RBAC", text)
+
+    def test_asi07_scopes_its_claim_to_signin_telemetry(self):
+        text = (ROOT / "hunting" / "asi07-insecure-inter-agent-comms.kql").read_text(encoding="utf-8")
+        self.assertIn("AADServicePrincipalSignInLogs", text)
+        self.assertIn("Network telemetry is not queried here", text)
+        self.assertNotIn("Hunts for network connections", text)
+
+
 if __name__ == "__main__":
     unittest.main()
