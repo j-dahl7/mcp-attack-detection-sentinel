@@ -126,7 +126,7 @@
     {
       "type": 1,
       "content": {
-        "json": "## CVE-2026-26118 — SSRF Token Theft Indicators"
+        "json": "## CVE-2026-26118 — SSRF-Informed Identity Access Indicators"
       },
       "name": "section-cve"
     },

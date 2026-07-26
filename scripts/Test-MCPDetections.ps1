@@ -1,112 +1,118 @@
+#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Validates the MCP Attack Detection Lab deployment.
-
-.DESCRIPTION
-    Checks that all analytics rules, hunting queries, and the workbook
-    are deployed and enabled in the target Sentinel workspace.
-
-.PARAMETER ResourceGroup
-    Resource group containing the Sentinel workspace.
-
-.PARAMETER WorkspaceName
-    Name of the Log Analytics workspace with Sentinel enabled.
-
-.EXAMPLE
-    ./Test-MCPDetections.ps1 -ResourceGroup "ccf-push-lab-rg" -WorkspaceName "ccf-push-lab-law"
+    Validates only the exact MCP lab resources recorded in its manifest.
 #>
 
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory)]
+    [ValidatePattern('^[A-Za-z0-9._()\-]+$')]
     [string]$ResourceGroup,
 
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory)]
+    [ValidatePattern('^[A-Za-z0-9\-]+$')]
     [string]$WorkspaceName
 )
 
-$ErrorActionPreference = "Stop"
-$passed = 0
-$failed = 0
+$ErrorActionPreference = 'Stop'
+$OwnerMarker = 'nine-lives-mcp-attack-detection-v1'
+$StatePath = Join-Path (Split-Path -Parent $PSScriptRoot) '.mcp-attack-detection-state.json'
+$RuleApiVersion = '2024-09-01'
+$SavedSearchApiVersion = '2020-08-01'
+$WorkbookApiVersion = '2023-06-01'
+$failures = [System.Collections.Generic.List[string]]::new()
 
-Write-Host "`n╔══════════════════════════════════════════════════════════╗" -ForegroundColor Cyan
-Write-Host "║   MCP Attack Detection — Validation                     ║" -ForegroundColor Cyan
-Write-Host "╚══════════════════════════════════════════════════════════╝`n" -ForegroundColor Cyan
+function Invoke-AzJson {
+    param([Parameter(Mandatory)][string[]]$Arguments)
+    $output = & az @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Azure CLI command failed: $(($output | Out-String).Trim())"
+    }
+    $text = ($output | Out-String).Trim()
+    if (-not $text) { return $null }
+    return $text | ConvertFrom-Json
+}
 
-# ── Check Analytics Rules ───────────────────────────────────────────────────
-Write-Host "[1/3] Checking analytics rules..." -ForegroundColor Cyan
+function Test-ExactResource {
+    param(
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][scriptblock]$Validate
+    )
+    try {
+        $resource = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $Url, '--only-show-errors', '--output', 'json')
+        if (-not (& $Validate $resource)) {
+            $failures.Add("$Label has mismatched provenance or identity.")
+            Write-Host "[FAIL] $Label" -ForegroundColor Red
+            return
+        }
+        Write-Host "[PASS] $Label" -ForegroundColor Green
+    }
+    catch {
+        $failures.Add("$Label is missing or unreadable: $($_.Exception.Message)")
+        Write-Host "[FAIL] $Label" -ForegroundColor Red
+    }
+}
 
-$expectedRules = @(
-    "LAB - MCP Server SSRF Token Theft (CVE-2026-26118)",
-    "LAB - MCP Tool Definition Mutation (Rug Pull Detection)",
-    "LAB - MCP Cross-Server Data Exfiltration Pattern",
-    "LAB - Anomalous MCP Tool Invocation Spike",
-    "LAB - MCP Identity Post-Exploitation Chain"
+if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) {
+    throw "Validation requires the ownership manifest created by deployment: $StatePath"
+}
+try {
+    $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+}
+catch {
+    throw "Ownership manifest is invalid JSON: $StatePath"
+}
+
+$account = Invoke-AzJson -Arguments @('account', 'show', '--only-show-errors', '--output', 'json')
+$workspace = Invoke-AzJson -Arguments @(
+    'monitor', 'log-analytics', 'workspace', 'show',
+    '--resource-group', $ResourceGroup,
+    '--workspace-name', $WorkspaceName,
+    '--only-show-errors', '--output', 'json'
 )
+$workspaceId = ([string]$workspace.id).TrimEnd('/')
+if ($state.version -ne 1 -or $state.owner -ne $OwnerMarker -or
+    $state.subscriptionId -ne [string]$account.id -or $state.workspaceId -ne $workspaceId) {
+    throw 'Ownership manifest does not match the active subscription and workspace.'
+}
+if (@($state.rules).Count -ne 5 -or @($state.savedSearches).Count -ne 7) {
+    throw 'Ownership manifest does not contain the expected resource inventory.'
+}
 
-$rules = az sentinel alert-rule list `
-    --resource-group $ResourceGroup `
-    --workspace-name $WorkspaceName -o json 2>$null | ConvertFrom-Json
-
-foreach ($expected in $expectedRules) {
-    $match = $rules | Where-Object { $_.displayName -eq $expected }
-    if ($match) {
-        $enabled = if ($match.enabled) { "enabled" } else { "disabled" }
-        Write-Host "    [✓] $expected ($enabled)" -ForegroundColor Green
-        $passed++
+$baseUri = "$workspaceId/providers/Microsoft.SecurityInsights"
+foreach ($rule in $state.rules) {
+    $id = [string]$rule.id
+    $url = "$baseUri/alertRules/$id`?api-version=$RuleApiVersion"
+    Test-ExactResource -Label "analytics rule $id" -Url $url -Validate {
+        param($resource)
+        $resource.name -eq $id -and
+            $resource.properties.description -match [regex]::Escape("[Owner: $OwnerMarker]")
     }
-    else {
-        Write-Host "    [✗] $expected — NOT FOUND" -ForegroundColor Red
-        $failed++
+}
+
+$expectedCategory = "MCP Attack Detection Lab [Owner: $OwnerMarker]"
+foreach ($search in $state.savedSearches) {
+    $name = [string]$search.name
+    $encodedName = [uri]::EscapeDataString($name)
+    $url = "$workspaceId/savedSearches/$encodedName`?api-version=$SavedSearchApiVersion"
+    Test-ExactResource -Label "hunting query $name" -Url $url -Validate {
+        param($resource)
+        $resource.name.Split('/')[-1] -eq $name -and $resource.properties.category -eq $expectedCategory
     }
 }
 
-# ── Check Hunting Queries ───────────────────────────────────────────────────
-Write-Host "`n[2/3] Checking hunting queries..." -ForegroundColor Cyan
-
-$searches = az monitor log-analytics workspace saved-search list `
-    --resource-group $ResourceGroup `
-    --workspace-name $WorkspaceName -o json 2>$null | ConvertFrom-Json
-
-$huntingCount = ($searches.value | Where-Object {
-    $_.properties.category -eq "MCP Attack Detection Lab"
-}).Count
-
-if ($huntingCount -ge 7) {
-    Write-Host "    [✓] $huntingCount hunting queries found" -ForegroundColor Green
-    $passed++
-}
-else {
-    Write-Host "    [✗] Expected 7 hunting queries, found $huntingCount" -ForegroundColor Red
-    $failed++
+$workbookId = [string]$state.workbook.id
+$workbookUrl = "$($state.workbook.resourceId)?api-version=$WorkbookApiVersion"
+Test-ExactResource -Label "workbook $workbookId" -Url $workbookUrl -Validate {
+    param($resource)
+    $resource.name -eq $workbookId -and $resource.tags.owner -eq $OwnerMarker
 }
 
-# ── Check Workbook ──────────────────────────────────────────────────────────
-Write-Host "`n[3/3] Checking workbook..." -ForegroundColor Cyan
-
-$workbooks = az resource list `
-    --resource-group $ResourceGroup `
-    --resource-type "Microsoft.Insights/workbooks" -o json 2>$null | ConvertFrom-Json
-
-$mcpWorkbook = $workbooks | Where-Object { $_.name -like "*mcp-security*" }
-
-if ($mcpWorkbook) {
-    Write-Host "    [✓] MCP Security Posture workbook deployed" -ForegroundColor Green
-    $passed++
-}
-else {
-    Write-Host "    [✗] Workbook not found" -ForegroundColor Red
-    $failed++
+if ($failures.Count -gt 0) {
+    $failures | ForEach-Object { Write-Error $_ }
+    exit 1
 }
 
-# ── Summary ─────────────────────────────────────────────────────────────────
-Write-Host "`n══════════════════════════════════════════════════════════" -ForegroundColor Cyan
-Write-Host "  Passed: $passed  |  Failed: $failed" -ForegroundColor $(if ($failed -eq 0) { "Green" } else { "Yellow" })
-Write-Host "══════════════════════════════════════════════════════════`n" -ForegroundColor Cyan
-
-if ($failed -gt 0) {
-    Write-Host "  Run Deploy-Lab.ps1 to deploy missing resources.`n" -ForegroundColor Yellow
-}
-else {
-    Write-Host "  All lab resources validated.`n" -ForegroundColor Green
-}
+Write-Host 'All 13 exact owned resources passed validation.' -ForegroundColor Green
