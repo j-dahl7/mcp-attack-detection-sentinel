@@ -23,7 +23,7 @@ The CVE-2026-26118 rule is a behavior-based heuristic informed by the Azure MCP 
 | Technique | ID | Rule / Query |
 |---|---|---|
 | Valid Accounts: Cloud | T1078.004 | Identity Access Anomaly, Post-Exploitation Chain |
-| Adversary-in-the-Middle | T1557 | Inter-Agent Communications hunting query |
+| Adversary-in-the-Middle | T1557 | Context for Inter-Agent Communications hunt; the query itself detects conditional-access gaps, not interception |
 | Supply Chain Compromise | T1195.002 | Tool Definition Mutation, Supply Chain |
 | Data from Cloud Storage | T1530 | Cross-Server Exfiltration |
 | Unsecured Credentials | T1552 | Cross-Server Exfiltration, Post-Exploitation |

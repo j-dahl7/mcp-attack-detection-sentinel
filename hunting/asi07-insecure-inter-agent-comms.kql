@@ -1,6 +1,6 @@
-// ASI07 — Insecure Inter-Agent Communication: Unencrypted or Unauthenticated MCP Traffic
+// ASI07 — Insecure Inter-Agent Communication: MCP Service-Principal Sign-Ins Without Successful Conditional Access
 // OWASP Agentic Top 10: ASI07 (Insecure Inter-Agent Communication)
-// MITRE ATT&CK: T1557 (Adversary-in-the-Middle)
+// MITRE ATT&CK context: T1557 (Adversary-in-the-Middle); this hunt does not detect network interception
 //
 // Hunts for sign-in events where conditional access was not successfully
 // applied to MCP service principals. Network telemetry is not queried here,
