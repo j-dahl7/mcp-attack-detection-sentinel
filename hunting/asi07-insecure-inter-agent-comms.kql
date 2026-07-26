@@ -2,11 +2,9 @@
 // OWASP Agentic Top 10: ASI07 (Insecure Inter-Agent Communication)
 // MITRE ATT&CK: T1557 (Adversary-in-the-Middle)
 //
-// Hunts for network connections between MCP server infrastructure using
-// non-TLS protocols, or sign-in events where conditional access was not
-// applied to MCP service principals. In multi-agent architectures, agents
-// communicate via MCP and A2A protocols. Without mTLS or strong auth,
-// a compromised agent can spoof messages to peers.
+// Hunts for sign-in events where conditional access was not successfully
+// applied to MCP service principals. Network telemetry is not queried here,
+// so this query does not prove whether MCP/A2A traffic used TLS or mTLS.
 let mcp_keywords = dynamic(["mcp", "model-context-protocol", "azure-mcp"]);
 // MCP service principal sign-ins without conditional access enforcement
 AADServicePrincipalSignInLogs
