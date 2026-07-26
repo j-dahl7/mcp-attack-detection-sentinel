@@ -109,6 +109,8 @@ class HuntingQueryIntegrityTests(unittest.TestCase):
         "network connections",
         "network traffic",
         "non-tls",
+        "unencrypted",
+        "unauthenticated",
         "unencrypted traffic",
         "packet",
     )
@@ -155,6 +157,10 @@ class HuntingQueryIntegrityTests(unittest.TestCase):
 
     def test_asi03_correlates_role_assignment_changes(self):
         text = (ROOT / "hunting" / "asi03-identity-privilege-abuse.kql").read_text(encoding="utf-8")
+        title = text.splitlines()[0].lower()
+        self.assertIn("broad mcp-associated activity and role-assignment changes", title)
+        self.assertNotIn("over-privileged", title)
+        self.assertNotIn("managed identities", title)
         self.assertIn("role_assignment_changes", text)
         self.assertIn("join kind=leftouter role_assignment_changes", text)
         self.assertIn("RoleAssignmentChanges", text)
@@ -163,6 +169,20 @@ class HuntingQueryIntegrityTests(unittest.TestCase):
 
     def test_asi07_scopes_its_claim_to_signin_telemetry(self):
         text = (ROOT / "hunting" / "asi07-insecure-inter-agent-comms.kql").read_text(encoding="utf-8")
+        title = text.splitlines()[0].lower()
+        self.assertIn("service-principal sign-ins without successful conditional access", title)
+        for unsupported_claim in (
+            "unencrypted",
+            "unauthenticated",
+            "traffic",
+            "network connection",
+            "non-tls",
+        ):
+            self.assertNotIn(
+                unsupported_claim,
+                title,
+                f"ASI07 title must not claim {unsupported_claim!r} detection",
+            )
         self.assertIn("AADServicePrincipalSignInLogs", text)
         self.assertIn("Network telemetry is not queried here", text)
         self.assertNotIn("Hunts for network connections", text)
