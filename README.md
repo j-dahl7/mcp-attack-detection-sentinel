@@ -1,4 +1,10 @@
+<p align="center">
+  <a href="https://nineliveszerotrust.com/"><img src="https://raw.githubusercontent.com/j-dahl7/j-dahl7/7f740e91fb563554111dc37f13e59f8d0e969581/assets/nine-lives-banner.png" width="100%" alt="Nine Lives, Zero Trust — Curiosity Verified." /></a>
+</p>
+
 # MCP Attack Detection — Sentinel Research Lab
+
+[Related reading on Sentinel MCP security](https://nineliveszerotrust.com/blog/sentinel-mcp-server-security/)
 
 Sentinel detection research for **MCP (Model Context Protocol) attack patterns**: unusual identity access after an MCP-related event, configuration writes with MCP naming hints, cross-resource access, and possible post-exploitation behavior. The rules map to the [OWASP Top 10 for Agentic Applications (2026)](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/).
 
