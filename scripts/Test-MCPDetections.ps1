@@ -25,13 +25,17 @@ $failures = [System.Collections.Generic.List[string]]::new()
 
 function Invoke-AzJson {
     param([Parameter(Mandatory)][string[]]$Arguments)
-    $output = & az @Arguments 2>&1
+    try { $output = & az @Arguments 2>&1 }
+    catch { throw 'Azure CLI read failed.' }
     if ($LASTEXITCODE -ne 0) {
-        throw "Azure CLI command failed: $(($output | Out-String).Trim())"
+        throw "Azure CLI read failed (exit $LASTEXITCODE)."
     }
     $text = ($output | Out-String).Trim()
     if (-not $text) { return $null }
-    return $text | ConvertFrom-Json
+    try { $resource = $text | ConvertFrom-Json -NoEnumerate -ErrorAction Stop }
+    catch { throw 'Azure CLI returned invalid JSON.' }
+    if ($resource -isnot [pscustomobject]) { throw 'Azure CLI returned an incomplete response.' }
+    return $resource
 }
 
 function Test-ExactResource {
@@ -50,7 +54,7 @@ function Test-ExactResource {
         Write-Host "[PASS] $Label" -ForegroundColor Green
     }
     catch {
-        $failures.Add("$Label is missing or unreadable: $($_.Exception.Message)")
+        $failures.Add("$Label is missing or unreadable.")
         Write-Host "[FAIL] $Label" -ForegroundColor Red
     }
 }
