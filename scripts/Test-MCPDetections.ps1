@@ -73,13 +73,9 @@ $workspace = Invoke-AzJson -Arguments @(
     '--only-show-errors', '--output', 'json'
 )
 $workspaceId = ([string]$workspace.id).TrimEnd('/')
-if ($state.version -ne 1 -or $state.owner -ne $OwnerMarker -or
-    $state.subscriptionId -ne [string]$account.id -or $state.workspaceId -ne $workspaceId) {
-    throw 'Ownership manifest does not match the active subscription and workspace.'
-}
-if (@($state.rules).Count -ne 5 -or @($state.savedSearches).Count -ne 7) {
-    throw 'Ownership manifest does not contain the expected resource inventory.'
-}
+. (Join-Path $PSScriptRoot 'LabManifest.ps1')
+$desiredState = Get-DesiredManifest $account.id $ResourceGroup $WorkspaceName $workspaceId
+Assert-DesiredManifest $state $desiredState
 
 $baseUri = "$workspaceId/providers/Microsoft.SecurityInsights"
 foreach ($rule in $state.rules) {

@@ -34,7 +34,7 @@ class LabContractTests(unittest.TestCase):
             "Assert-OwnedSavedSearch",
             "Assert-OwnedWorkbook",
         ):
-            self.assertIn(required, DEPLOY)
+            self.assertIn(required, DEPLOY + (ROOT / "scripts/LabManifest.ps1").read_text())
 
         broad_delete_patterns = (
             "alert-rule list",
@@ -66,6 +66,22 @@ class LabContractTests(unittest.TestCase):
         rule_text = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "analytics-rules").glob("*.json"))
         self.assertIn("set_has_element", rule_text)
         self.assertNotRegex(rule_text, r"BaselineResources\s+!has")
+
+    def test_signin_windows_use_success_and_stable_ids(self):
+        workbook = json.loads((ROOT / "workbook/mcp-security-posture.json").read_text(encoding="utf-8"))
+        panel = next(item["content"] for item in workbook["items"] if item["name"] == "cve-ssrf-table")
+        rule = json.loads((ROOT / "analytics-rules/mcp-ssrf-token-theft.json").read_text())
+        self.assertIn("13 days", panel["title"])
+        for query in (rule["properties"]["query"], panel["query"]):
+            self.assertIn('tostring(ResultType) == "0"', query)
+            self.assertIn("by ServicePrincipalId;", query)
+            self.assertNotIn("by ServicePrincipalId,", query)
+            self.assertIn("set_has_element(BaselineResources, ResourceIdentity)", query)
+            self.assertNotRegex(query, r"BaselineResources\s+!has")
+            self.assertIn("TimeGenerated <= ago(1d)", query)
+            self.assertIn("TimeGenerated > ago(1d)", query)
+        for source in (DEPLOY, VERIFY):
+            self.assertIn("Assert-DesiredManifest", source)
 
     def test_publication_boundary_is_truthful(self):
         self.assertNotIn("/blog/mcp-attack-detection-sentinel/", README)
