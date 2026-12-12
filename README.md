@@ -12,7 +12,7 @@ The CVE-2026-26118 rule is a behavior-based heuristic informed by the Azure MCP 
 |----------|------|---------------|
 | LAB - MCP SSRF-Informed Identity Access Anomaly (CVE-2026-26118) | Behavioral analytics rule (High) | ASI03 |
 | LAB - MCP Tool Definition Mutation (Rug Pull Detection) | Analytics Rule (High) | ASI01, ASI04 |
-| LAB - MCP Cross-Server Data Exfiltration Pattern | Analytics Rule (Medium) | ASI02, ASI03 |
+| LAB - MCP Unusual Azure Activity by Caller | Analytics Rule (Medium) | ASI02, ASI03 |
 | LAB - Anomalous MCP Tool Invocation Spike | Analytics Rule (Medium) | ASI02 |
 | LAB - MCP Identity Post-Exploitation Chain | Analytics Rule (High) | ASI03 |
 | MCP Attack Detection — Security Posture | Workbook | All |
@@ -25,36 +25,33 @@ The CVE-2026-26118 rule is a behavior-based heuristic informed by the Azure MCP 
 | Valid Accounts: Cloud | T1078.004 | Identity Access Anomaly, Post-Exploitation Chain |
 | Adversary-in-the-Middle | T1557 | Context for Inter-Agent Communications hunt; the query itself detects conditional-access gaps, not interception |
 | Supply Chain Compromise | T1195.002 | Tool Definition Mutation, Supply Chain |
-| Data from Cloud Storage | T1530 | Cross-Server Exfiltration |
-| Unsecured Credentials | T1552 | Cross-Server Exfiltration, Post-Exploitation |
+| Data from Cloud Storage | T1530 | Unusual Azure Activity by Caller |
+| Unsecured Credentials | T1552 | Unusual Azure Activity by Caller, Post-Exploitation |
 | Cloud API | T1059.009 | Invocation Spike, Code Execution |
 | Serverless Execution | T1648 | Code Execution |
 | Stored Data Manipulation | T1565.001 | Memory & Context Poisoning |
 
 ## Quick Start
 
+Review the plan in a disposable research workspace.
+
 ```powershell
-# Review the exact plan. This performs no mutations.
-./scripts/Deploy-Lab.ps1 `
-    -ResourceGroup "rg-sentinel-lab" `
-    -WorkspaceName "law-sentinel-lab" `
-    -WhatIf
+$scope = @{ResourceGroup="rg-sentinel-lab"; WorkspaceName="law-sentinel-lab"}
+./scripts/Deploy-Lab.ps1 @scope -WhatIf
+```
 
-# Deploy analytics rules (disabled), hunting queries, and workbook.
-./scripts/Deploy-Lab.ps1 `
-    -ResourceGroup "rg-sentinel-lab" `
-    -WorkspaceName "law-sentinel-lab"
+Once the scope is approved, deploy disabled rules and check the exact inventory.
 
-# After reviewing the queries, opt in to enabling the rules.
-./scripts/Deploy-Lab.ps1 `
-    -ResourceGroup "rg-sentinel-lab" `
-    -WorkspaceName "law-sentinel-lab" `
-    -EnableRules
+```powershell
+./scripts/Deploy-Lab.ps1 @scope
+./scripts/Test-MCPDetections.ps1 @scope
+```
 
-# Validate the exact manifest-owned deployment.
-./scripts/Test-MCPDetections.ps1 `
-    -ResourceGroup "rg-sentinel-lab" `
-    -WorkspaceName "law-sentinel-lab"
+Review the queries, validate table schemas and evaluate expected incident volume.
+Only enable the rules after approving incident creation.
+
+```powershell
+./scripts/Deploy-Lab.ps1 @scope -EnableRules
 ```
 
 ## Prerequisites
@@ -68,7 +65,7 @@ The CVE-2026-26118 rule is a behavior-based heuristic informed by the Azure MCP 
 ## Safety and ownership model
 
 - All rule and workbook IDs are deterministic and scoped to the exact workspace.
-- Deployment writes an owner-only `.mcp-attack-detection-state.json` manifest before the first cloud mutation.
+- Deployment writes a local `.mcp-attack-detection-state.json` manifest before the first cloud mutation. Secure the checkout first. Unix sets mode 0600 before writing the contents. Windows inherits directory permissions.
 - Existing resources are preflighted before any write. The script refuses same-ID resources without the expected provenance and never adopts them without its manifest.
 - Analytics rules are deployed disabled unless `-EnableRules` is explicitly supplied.
 - `-WhatIf` performs the same reads and collision checks with zero writes.
@@ -85,16 +82,23 @@ The CVE-2026-26118 rule is a behavior-based heuristic informed by the Azure MCP 
 
 ## Cleanup
 
+Preview the exact scope with the same workspace parameters.
+
 ```powershell
-./scripts/Deploy-Lab.ps1 `
-    -ResourceGroup "rg-sentinel-lab" `
-    -WorkspaceName "law-sentinel-lab" `
-    -Destroy
+./scripts/Deploy-Lab.ps1 @scope -Destroy -WhatIf
 ```
 
-Run the same command with `-WhatIf` first to preview the exact deletions. Cleanup fails closed if the manifest is absent, points to another subscription/workspace, or any resource no longer carries this lab's provenance.
+After approval, run the separate removal command.
+
+```powershell
+./scripts/Deploy-Lab.ps1 @scope -Destroy
+```
+
+Declining a prerequisite stops the run. The manifest is retained until all 13 resources return explicit ResourceNotFound responses on read-back. Review partial results and rerun the preview if necessary.
 
 ## Evidence boundary
+
+The service principal rule and managed identity workbook table count successful sign-ins. Each compares the last 24 hours with the preceding 13 days by stable ID. The workbook table uses this fixed window independently of the picker. Sign-ins do not establish which operations took place. The Azure Activity rule uses caller and operation text as clues. Confirm identity and data access from independent audit evidence.
 
 These queries are research starting points. They rely on naming heuristics and on tenant-specific Entra and Azure Activity schemas. Validate table availability, field names, baselines, allowlists, query cost, and false-positive behavior in a non-production workspace before enabling them. They provide suspicious-behavior evidence, not exploit attribution.
 

@@ -66,16 +66,15 @@ function Invoke-AzJson {
     $exitCode = $LASTEXITCODE
     $text = ($output | Out-String).Trim()
     if ($exitCode -ne 0) {
-        if ($NotFoundIsNull -and $text -match '(?i)(ResourceNotFound|not found|could not be found|status code.?404|HTTP 404)') {
+        if ($NotFoundIsNull -and $text -match '(?i)\bResourceNotFound\b') {
             return $null
         }
         throw "Azure CLI command failed: $text"
     }
 
-    if (-not $text) {
-        return $null
-    }
-    return $text | ConvertFrom-Json
+    $response = $text | ConvertFrom-Json -NoEnumerate
+    if ($response -isnot [pscustomobject]) { throw 'Azure CLI returned an incomplete read response.' }
+    return $response
 }
 
 function Invoke-AzMutation {
@@ -93,7 +92,8 @@ function Invoke-AzMutation {
     )
 
     if (-not $PSCmdlet.ShouldProcess($Target, $Action)) {
-        return
+        if ($WhatIfPreference) { return }
+        throw 'Mutation declined. Stopping and retaining ownership state.'
     }
 
     $bodyPath = $null
@@ -101,7 +101,7 @@ function Invoke-AzMutation {
         $effectiveArguments = $Arguments
         if ($PSBoundParameters.ContainsKey('JsonBody')) {
             $bodyPath = [System.IO.Path]::GetTempFileName()
-            $JsonBody | Set-Content -LiteralPath $bodyPath -Encoding utf8NoBOM
+            $JsonBody | Set-Content -LiteralPath $bodyPath -Encoding utf8NoBOM -Confirm:$false
             $effectiveArguments = @($Arguments | ForEach-Object {
                 if ($_ -eq '@__BODY_FILE__') { "@$bodyPath" } else { $_ }
             })
@@ -114,28 +114,21 @@ function Invoke-AzMutation {
     }
     finally {
         if ($bodyPath -and (Test-Path -LiteralPath $bodyPath)) {
-            Remove-Item -LiteralPath $bodyPath -Force
+            Remove-Item -LiteralPath $bodyPath -Force -Confirm:$false
         }
     }
 }
 
-function Get-StableGuid {
-    param([Parameter(Mandatory)][string]$Value)
-
-    $bytes = [System.Security.Cryptography.SHA256]::HashData(
-        [System.Text.Encoding]::UTF8.GetBytes($Value)
-    )[0..15]
-    $bytes[6] = ($bytes[6] -band 0x0f) -bor 0x50
-    $bytes[8] = ($bytes[8] -band 0x3f) -bor 0x80
-    return ([guid]::new([byte[]]$bytes)).ToString()
-}
+. (Join-Path $PSScriptRoot 'LabManifest.ps1')
 
 function Read-State {
     if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) {
         return $null
     }
     try {
-        return Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+        $manifest = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json -NoEnumerate
+        if ($manifest -isnot [pscustomobject]) { throw 'Expected a manifest object.' }
+        return $manifest
     }
     catch {
         throw "Ownership manifest is invalid JSON: $StatePath"
@@ -161,23 +154,26 @@ function Write-State {
     param([Parameter(Mandatory)]$State)
 
     if (-not $PSCmdlet.ShouldProcess($StatePath, 'Write ownership manifest before cloud mutation')) {
-        return
+        if ($WhatIfPreference) { return }
+        throw 'Ownership manifest write declined. Stopping before cloud changes.'
     }
 
     $temporary = "$StatePath.$([guid]::NewGuid().ToString('N')).tmp"
     try {
-        $State | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $temporary -Encoding utf8NoBOM
+        $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $stream.Dispose()
         if (-not $IsWindows) {
             & chmod 600 -- $temporary
             if ($LASTEXITCODE -ne 0) {
                 throw 'Could not set owner-only permissions on the ownership manifest.'
             }
         }
-        Move-Item -LiteralPath $temporary -Destination $StatePath -Force
+        $State | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $temporary -Encoding utf8NoBOM -Confirm:$false
+        [IO.File]::Move($temporary, $StatePath, $false)
     }
     finally {
         if (Test-Path -LiteralPath $temporary) {
-            Remove-Item -LiteralPath $temporary -Force
+            Remove-Item -LiteralPath $temporary -Force -Confirm:$false
         }
     }
 }
@@ -219,15 +215,20 @@ if (-not $subscriptionId -or -not $workspaceId) {
 
 $baseUri = "$workspaceId/providers/Microsoft.SecurityInsights"
 $state = Read-State
+$desiredState = Get-DesiredManifest $subscriptionId $ResourceGroup $WorkspaceName $workspaceId
+if ($state) {
+    Assert-StateContext -State $state -SubscriptionId $subscriptionId -WorkspaceId $workspaceId
+    Assert-DesiredManifest $state $desiredState
+}
 
 if ($Destroy) {
     if (-not $state) {
         throw "Cleanup requires the exact ownership manifest: $StatePath"
     }
-    Assert-StateContext -State $state -SubscriptionId $subscriptionId -WorkspaceId $workspaceId
-
+    $targets = [System.Collections.Generic.List[string]]::new()
     foreach ($rule in $state.rules) {
         $url = "$baseUri/alertRules/$($rule.id)?api-version=$RuleApiVersion"
+        $targets.Add($url)
         $existing = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $url, '--only-show-errors', '--output', 'json') -NotFoundIsNull
         if ($existing) {
             Assert-OwnedRule -Resource $existing -ExpectedId $rule.id
@@ -238,6 +239,7 @@ if ($Destroy) {
     foreach ($search in $state.savedSearches) {
         $encodedName = [uri]::EscapeDataString([string]$search.name)
         $url = "$workspaceId/savedSearches/$encodedName`?api-version=$SavedSearchApiVersion"
+        $targets.Add($url)
         $existing = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $url, '--only-show-errors', '--output', 'json') -NotFoundIsNull
         if ($existing) {
             Assert-OwnedSavedSearch -Resource $existing -ExpectedName $search.name
@@ -246,19 +248,26 @@ if ($Destroy) {
     }
 
     $workbookUrl = "$($state.workbook.resourceId)?api-version=$WorkbookApiVersion"
+    $targets.Add($workbookUrl)
     $existingWorkbook = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $workbookUrl, '--only-show-errors', '--output', 'json') -NotFoundIsNull
     if ($existingWorkbook) {
         Assert-OwnedWorkbook -Resource $existingWorkbook -ExpectedId $state.workbook.id
         Invoke-AzMutation -Arguments @('rest', '--method', 'delete', '--url', $workbookUrl, '--only-show-errors', '--output', 'none') -Target $workbookUrl -Action 'Delete exact owned workbook'
     }
 
-    if ($PSCmdlet.ShouldProcess($StatePath, 'Remove ownership manifest after exact cleanup')) {
-        Remove-Item -LiteralPath $StatePath -Force
-    }
     if ($WhatIfPreference) {
         Write-Host 'Cleanup preview complete. No manifest or cloud resources were changed.' -ForegroundColor Cyan
         return
     }
+    foreach ($target in $targets) {
+        $remaining = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $target, '--only-show-errors', '--output', 'json') -NotFoundIsNull
+        if ($null -ne $remaining) { throw 'Deletion unconfirmed. Ownership manifest retained.' }
+    }
+    if (-not $PSCmdlet.ShouldProcess($StatePath, 'Remove ownership manifest after exact cleanup')) {
+        throw 'Manifest removal declined. Ownership manifest retained.'
+    }
+    Assert-DesiredManifest (Read-State) $desiredState
+    Remove-Item -LiteralPath $StatePath -Force -Confirm:$false
     Write-Host 'Exact owned lab resources removed.' -ForegroundColor Green
     return
 }
@@ -266,47 +275,10 @@ if ($Destroy) {
 $rulesPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'analytics-rules'
 $huntingPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'hunting'
 $workbookPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'workbook/mcp-security-posture.json'
-$ruleFiles = @(Get-ChildItem -LiteralPath $rulesPath -Filter '*.json' | Sort-Object Name)
-$huntingFiles = @(Get-ChildItem -LiteralPath $huntingPath -Filter '*.kql' | Sort-Object Name)
-if ($ruleFiles.Count -ne 5 -or $huntingFiles.Count -ne 7 -or -not (Test-Path -LiteralPath $workbookPath)) {
-    throw 'Expected five rule definitions, seven hunting queries, and one workbook definition.'
-}
-
-$rules = @($ruleFiles | ForEach-Object {
-    [ordered]@{
-        file = $_.Name
-        id = Get-StableGuid "$OwnerMarker|$($workspaceId.ToLowerInvariant())|rule|$($_.BaseName)"
-    }
-})
-$savedSearches = @($huntingFiles | ForEach-Object {
-    [ordered]@{
-        file = $_.Name
-        name = "nine-lives-mcp-$($_.BaseName)"
-    }
-})
-$workbookId = Get-StableGuid "$OwnerMarker|$($workspaceId.ToLowerInvariant())|workbook"
-$workbookResourceId = "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Insights/workbooks/$workbookId"
-$desiredState = [ordered]@{
-    version = 1
-    owner = $OwnerMarker
-    subscriptionId = $subscriptionId
-    resourceGroup = $ResourceGroup
-    workspaceName = $WorkspaceName
-    workspaceId = $workspaceId
-    rules = $rules
-    savedSearches = $savedSearches
-    workbook = [ordered]@{
-        id = $workbookId
-        resourceId = $workbookResourceId
-    }
-}
-
-if ($state) {
-    Assert-StateContext -State $state -SubscriptionId $subscriptionId -WorkspaceId $workspaceId
-    if (($state | ConvertTo-Json -Depth 12 -Compress) -ne ($desiredState | ConvertTo-Json -Depth 12 -Compress)) {
-        throw 'Ownership manifest does not match the deterministic desired resource set.'
-    }
-}
+$rules = $desiredState.rules
+$savedSearches = $desiredState.savedSearches
+$workbookId = $desiredState.workbook.id
+$workbookResourceId = $desiredState.workbook.resourceId
 
 foreach ($rule in $rules) {
     $url = "$baseUri/alertRules/$($rule.id)?api-version=$RuleApiVersion"
@@ -340,7 +312,8 @@ if ($existingWorkbook) {
     Assert-OwnedWorkbook -Resource $existingWorkbook -ExpectedId $workbookId
 }
 
-Write-State -State $desiredState
+if (-not $state) { Write-State -State $desiredState }
+if (-not $WhatIfPreference) { Assert-DesiredManifest (Read-State) $desiredState }
 
 foreach ($rule in $rules) {
     $definition = Get-Content -LiteralPath (Join-Path $rulesPath $rule.file) -Raw | ConvertFrom-Json

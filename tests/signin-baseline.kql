@@ -1,0 +1,17 @@
+// Synthetic regression. Expect just new-id. A rename cannot erase history.
+// Historical failures cannot suppress a new success. Recent failures do not alert.
+let successful = datatable(Days:int, ServicePrincipalId:string, ServicePrincipalName:string, ResourceIdentity:string, ResultType:string)
+[
+  3, "one", "old", "known-id", "0",
+  2, "one", "old", "new-id", "1",
+  0, "one", "mcp", "known-id", "0",
+  0, "one", "mcp", "failed-id", "1",
+  0, "one", "mcp", "new-id", "0"
+] | where tostring(ResultType) == "0";
+let baseline = successful | where Days >= 1 | summarize BaselineResources = make_set(ResourceIdentity) by ServicePrincipalId;
+successful
+| where Days < 1 and ServicePrincipalName == "mcp"
+| join kind=leftouter baseline on ServicePrincipalId
+| where isnull(BaselineResources) or not(set_has_element(BaselineResources, ResourceIdentity))
+| summarize Rows=count(), Expected=countif(ResourceIdentity == "new-id")
+| extend Passed = Rows == 1 and Expected == 1

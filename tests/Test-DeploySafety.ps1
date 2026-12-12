@@ -1,11 +1,12 @@
 #Requires -Version 7.0
 
 $ErrorActionPreference = 'Stop'
-$Root = Split-Path -Parent $PSScriptRoot
-$Deploy = Join-Path $Root 'scripts/Deploy-Lab.ps1'
-$State = Join-Path $Root '.mcp-attack-detection-state.json'
+$SourceRoot = Split-Path -Parent $PSScriptRoot
+$Fixture = $null
 $global:McpLabMockCalls = [System.Collections.Generic.List[string]]::new()
 $global:McpLabForeignCollision = $false
+$global:McpLabReadCount = 0
+$global:McpLabDelayedReadback = $false
 
 function global:az {
     $arguments = @($args | ForEach-Object { [string]$_ })
@@ -20,6 +21,11 @@ function global:az {
         return '{"id":"/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-test/providers/Microsoft.OperationalInsights/workspaces/law-test","location":"eastus"}'
     }
     if ($arguments[0] -eq 'rest' -and $arguments[2] -eq 'get') {
+        $global:McpLabReadCount++
+        if ($global:McpLabDelayedReadback -and $global:McpLabReadCount -gt 13) {
+            $global:LASTEXITCODE = 0
+            return '{"name":"pending"}'
+        }
         if ($global:McpLabForeignCollision) {
             $global:LASTEXITCODE = 0
             return '{"name":"foreign-resource","properties":{"description":"foreign","category":"foreign"},"tags":{"owner":"foreign"}}'
@@ -32,7 +38,22 @@ function global:az {
 }
 
 try {
-    Remove-Item -LiteralPath $State -Force -ErrorAction SilentlyContinue
+    # Deploy-Lab resolves the manifest relative to its own script directory.
+    # Stage only the preview inputs. Never copy or clear the checkout's state.
+    $Fixture = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('mcp-safety-' + [guid]::NewGuid().ToString('N')))
+    $Root = $Fixture.FullName
+    foreach ($folder in 'scripts', 'analytics-rules', 'hunting', 'workbook') {
+        $null = New-Item -ItemType Directory -Path (Join-Path $Root $folder)
+    }
+    $Deploy = Join-Path $Root 'scripts/Deploy-Lab.ps1'
+    $State = Join-Path $Root '.mcp-attack-detection-state.json'
+    Copy-Item -LiteralPath (Join-Path $SourceRoot 'scripts/LabManifest.ps1') -Destination (Join-Path $Root 'scripts')
+    Copy-Item -LiteralPath (Join-Path $SourceRoot 'scripts/Deploy-Lab.ps1') -Destination $Deploy
+    Copy-Item -LiteralPath (Join-Path $SourceRoot 'workbook/mcp-security-posture.json') -Destination (Join-Path $Root 'workbook')
+    Get-ChildItem -LiteralPath (Join-Path $SourceRoot 'analytics-rules') -File -Filter '*.json' |
+        Copy-Item -Destination (Join-Path $Root 'analytics-rules')
+    Get-ChildItem -LiteralPath (Join-Path $SourceRoot 'hunting') -File -Filter '*.kql' |
+        Copy-Item -Destination (Join-Path $Root 'hunting')
 
     try {
         & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -WhatIf
@@ -68,11 +89,48 @@ try {
         throw 'Collision preflight created an ownership manifest.'
     }
 
+    $global:McpLabForeignCollision = $false
+    $OwnerMarker = 'nine-lives-mcp-attack-detection-v1'
+    . (Join-Path $Root 'scripts/LabManifest.ps1')
+    $sub = '00000000-0000-0000-0000-000000000001'
+    $workspace = "/subscriptions/$sub/resourceGroups/rg-test/providers/Microsoft.OperationalInsights/workspaces/law-test"
+    $manifest = Get-DesiredManifest $sub 'rg-test' 'law-test' $workspace
+    $manifest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $State
+    $before = (Get-FileHash -LiteralPath $State).Hash
+    & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -Destroy -WhatIf
+    if ((Get-FileHash -LiteralPath $State).Hash -ne $before) { throw 'Preview changed fixture state.' }
+    $global:McpLabReadCount = 0
+    $global:McpLabDelayedReadback = $true
+    $blocked = $false
+    try { & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -Destroy -Confirm:$false }
+    catch { $blocked = $_.Exception.Message -match 'Deletion unconfirmed' }
+    if (-not $blocked -or (Get-FileHash -LiteralPath $State).Hash -ne $before) { throw 'Pending deletion lost state.' }
+    $global:McpLabDelayedReadback = $false
+    $global:McpLabReadCount = 0
+    & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -Destroy -Confirm:$false
+    if ((Test-Path -LiteralPath $State) -or $global:McpLabReadCount -ne 26) { throw 'Expected two complete inventories.' }
+    foreach ($case in 'duplicate','workbook') {
+        $bad = $manifest | ConvertTo-Json -Depth 12 | ConvertFrom-Json
+        if ($case -eq 'duplicate') { $bad.rules[1].id = $bad.rules[0].id }
+        else { $bad.workbook.resourceId += '-other' }
+        $bad | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $State
+        $before = (Get-FileHash -LiteralPath $State).Hash
+        $blocked = $false
+        try { & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -Destroy -Confirm:$false }
+        catch { $blocked = $_.Exception.Message -match 'deterministic' }
+        if (-not $blocked -or (Get-FileHash -LiteralPath $State).Hash -ne $before) { throw "Unsafe $case handling." }
+    }
+
     Write-Host 'Deployment WhatIf and collision safety tests passed.' -ForegroundColor Green
 }
 finally {
-    Remove-Item -LiteralPath $State -Force -ErrorAction SilentlyContinue
+    if ($null -ne $Fixture) {
+        $resolved = (Resolve-Path -LiteralPath $Fixture.FullName).Path
+        if ((Split-Path -Parent $resolved) -ne [IO.Path]::GetTempPath().TrimEnd([IO.Path]::DirectorySeparatorChar) -or
+            (Split-Path -Leaf $resolved) -notmatch '^mcp-safety-[0-9a-f]{32}$') { throw 'Unexpected fixture path.' }
+        Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Continue
+    }
     Remove-Item -Path Function:\az -Force -ErrorAction SilentlyContinue
     Remove-Variable -Name McpLabMockCalls -Scope Global -ErrorAction SilentlyContinue
-    Remove-Variable -Name McpLabForeignCollision -Scope Global -ErrorAction SilentlyContinue
+    Remove-Variable -Name McpLabForeignCollision,McpLabDelayedReadback,McpLabReadCount -Scope Global -ErrorAction SilentlyContinue
 }

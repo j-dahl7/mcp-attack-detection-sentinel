@@ -1,8 +1,8 @@
-// ASI02 — Tool Misuse & Exploitation: MCP Identity Accessing Unexpected Resource Types
+// ASI02 — Tool Misuse & Exploitation: MCP Identity Accessing Unexpected Provider Namespaces
 // OWASP Agentic Top 10: ASI02 (Tool Misuse & Exploitation)
 // MITRE ATT&CK: T1530 (Data from Cloud Storage), T1059.009 (Cloud API)
 //
-// Hunts for MCP-associated identities performing operations on resource types
+// Hunts for MCP-associated identities performing operations on provider namespaces
 // they have not historically accessed. Tool misuse occurs when an agent is
 // manipulated into using legitimate tools for unintended purposes, such as
 // reading files, accessing databases, or invoking APIs outside its scope.
@@ -14,13 +14,14 @@ let mcp_activity =
     | where Caller has_any (mcp_keywords)
         or Properties_d has_any (mcp_keywords)
     | where ActivityStatusValue == "Success"
-    | extend ResourceType = tostring(split(_ResourceId, "/providers/")[1])
-    | extend ResourceType = tostring(split(ResourceType, "/")[0]);
-// Resource types accessed historically vs. recently
+    | extend ProviderNamespace = tostring(split(_ResourceId, "/providers/")[1])
+    | extend ProviderNamespace = tostring(split(ProviderNamespace, "/")[0])
+    | where isnotempty(ProviderNamespace);
+// Provider namespaces accessed historically vs. recently
 let historical =
     mcp_activity
-    | where TimeGenerated < ago(1d)
-    | summarize by Caller, ResourceType;
+    | where TimeGenerated <= ago(1d)
+    | summarize by Caller, ProviderNamespace;
 let recent =
     mcp_activity
     | where TimeGenerated > ago(1d)
@@ -28,12 +29,12 @@ let recent =
         OperationCount = count(),
         Operations = make_set(OperationNameValue, 10),
         Resources = make_set(_ResourceId, 5)
-      by Caller, ResourceType;
+      by Caller, ProviderNamespace;
 recent
-| join kind=leftanti historical on Caller, ResourceType
+| join kind=leftanti historical on Caller, ProviderNamespace
 | project
     Caller,
-    NewResourceType = ResourceType,
+    NewProviderNamespace = ProviderNamespace,
     OperationCount,
     Operations,
     Resources

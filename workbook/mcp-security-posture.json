@@ -24,13 +24,27 @@
             },
             "typeSettings": {
               "selectableValues": [
-                { "durationMs": 3600000 },
-                { "durationMs": 14400000 },
-                { "durationMs": 86400000 },
-                { "durationMs": 259200000 },
-                { "durationMs": 604800000 },
-                { "durationMs": 1209600000 },
-                { "durationMs": 2592000000 }
+                {
+                  "durationMs": 3600000
+                },
+                {
+                  "durationMs": 14400000
+                },
+                {
+                  "durationMs": 86400000
+                },
+                {
+                  "durationMs": 259200000
+                },
+                {
+                  "durationMs": 604800000
+                },
+                {
+                  "durationMs": 1209600000
+                },
+                {
+                  "durationMs": 2592000000
+                }
               ]
             }
           }
@@ -55,8 +69,17 @@
         "queryType": 0,
         "visualization": "tiles",
         "tileSettings": {
-          "titleContent": { "columnMatch": "Risk", "formatter": 1 },
-          "leftContent": { "columnMatch": "Count", "formatter": 12, "formatOptions": { "palette": "auto" } }
+          "titleContent": {
+            "columnMatch": "Risk",
+            "formatter": 1
+          },
+          "leftContent": {
+            "columnMatch": "Count",
+            "formatter": 12,
+            "formatOptions": {
+              "palette": "auto"
+            }
+          }
         }
       },
       "name": "owasp-risk-tiles"
@@ -134,9 +157,9 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "let lookback = 14d;\nlet mcp_keywords = dynamic([\"mcp\", \"model-context-protocol\", \"azure-mcp\"]);\nlet baseline =\n    AADManagedIdentitySignInLogs\n    | where TimeGenerated between (ago(lookback) .. ago(1d))\n    | where ServicePrincipalName has_any (mcp_keywords)\n    | summarize BaselineResources = make_set(ResourceIdentity) by ServicePrincipalId;\nAADManagedIdentitySignInLogs\n| where TimeGenerated > ago(1d)\n| where ServicePrincipalName has_any (mcp_keywords)\n| join kind=leftouter baseline on ServicePrincipalId\n| where BaselineResources !has ResourceIdentity or isempty(BaselineResources)\n| project\n    TimeGenerated,\n    ServicePrincipalName,\n    NewResource = ResourceDisplayName,\n    IPAddress,\n    Location,\n    ResultType\n| sort by TimeGenerated desc",
+        "query": "let mcp_keywords = dynamic([\"mcp\", \"model-context-protocol\", \"azure-mcp\"]);\nlet successful =\n    AADManagedIdentitySignInLogs\n    | where TimeGenerated between (ago(14d) .. now())\n    | where tostring(ResultType) == \"0\"\n    | where isnotempty(ServicePrincipalId) and isnotempty(ResourceIdentity);\nlet baseline =\n    successful\n    | where TimeGenerated <= ago(1d)\n    | summarize BaselineResources = make_set(ResourceIdentity) by ServicePrincipalId;\nsuccessful\n| where TimeGenerated > ago(1d)\n| where ServicePrincipalName has_any (mcp_keywords)\n| join kind=leftouter baseline on ServicePrincipalId\n| where isnull(BaselineResources) or not(set_has_element(BaselineResources, ResourceIdentity))\n| project\n    TimeGenerated,\n    ServicePrincipalName,\n    NewResource = ResourceDisplayName,\n    IPAddress,\n    Location,\n    ResultType\n| sort by TimeGenerated desc",
         "size": 0,
-        "title": "First-Time Resource Access by MCP Identities (CVE-2026-26118 Pattern)",
+        "title": "New managed-identity sign-ins · fixed 24 hours against prior 13 days (independent of time picker)",
         "queryType": 0,
         "visualization": "table"
       },
