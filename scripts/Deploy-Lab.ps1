@@ -62,17 +62,25 @@ function Invoke-AzJson {
         [switch]$NotFoundIsNull
     )
 
-    $output = & az @Arguments 2>&1
+    try { $output = & az @Arguments 2>&1 }
+    catch { throw 'Azure CLI read failed. Verify the active context and permissions.' }
     $exitCode = $LASTEXITCODE
     $text = ($output | Out-String).Trim()
     if ($exitCode -ne 0) {
-        if ($NotFoundIsNull -and $text -match '(?i)\bResourceNotFound\b') {
-            return $null
+        if ($NotFoundIsNull) {
+            if ($text -match '^(?:ERROR:\s*)?(?:ResourceNotFound$|\(ResourceNotFound\)(?:\s|$))') { return $null }
+            if ($text -match '(?s)^(?:ERROR:\s*)?Not Found\((?<json>\{.*\})\)$') {
+                try {
+                    $code = ($Matches.json | ConvertFrom-Json -ErrorAction Stop).error.code
+                    if ($code -is [string] -and $code -eq 'ResourceNotFound') { return $null }
+                } catch { }
+            }
         }
-        throw "Azure CLI command failed: $text"
+        throw "Azure CLI read failed (exit $exitCode). No response body was logged."
     }
 
-    $response = $text | ConvertFrom-Json -NoEnumerate
+    try { $response = $text | ConvertFrom-Json -NoEnumerate -ErrorAction Stop }
+    catch { throw 'Azure CLI returned invalid JSON.' }
     if ($response -isnot [pscustomobject]) { throw 'Azure CLI returned an incomplete read response.' }
     return $response
 }
@@ -88,7 +96,9 @@ function Invoke-AzMutation {
         [Parameter(Mandatory)]
         [string]$Action,
 
-        [string]$JsonBody
+        [string]$JsonBody,
+
+        [object]$CleanupTarget
     )
 
     if (-not $PSCmdlet.ShouldProcess($Target, $Action)) {
@@ -107,9 +117,16 @@ function Invoke-AzMutation {
             })
         }
 
-        $output = & az @effectiveArguments 2>&1
+        if ($CleanupTarget) {
+            Assert-DesiredManifest (Read-State) $desiredState
+            if (-not (Test-CleanupTarget $CleanupTarget)) {
+                throw 'Cleanup target disappeared after review. Recheck the inventory.'
+            }
+        }
+        try { $null = & az @effectiveArguments 2>&1 }
+        catch { throw 'Azure CLI mutation failed. Verify the target before retrying.' }
         if ($LASTEXITCODE -ne 0) {
-            throw "Azure CLI mutation failed: $(($output | Out-String).Trim())"
+            throw "Azure CLI mutation failed (exit $LASTEXITCODE). Verify the target before retrying."
         }
     }
     finally {
@@ -180,7 +197,8 @@ function Write-State {
 
 function Assert-OwnedRule {
     param($Resource, [string]$ExpectedId)
-    if ($Resource.name -ne $ExpectedId -or $Resource.properties.description -notmatch [regex]::Escape("[Owner: $OwnerMarker]")) {
+    if ($Resource.name -isnot [string] -or $Resource.name -ne $ExpectedId -or
+        $Resource.properties.description -isnot [string] -or $Resource.properties.description -notmatch [regex]::Escape("[Owner: $OwnerMarker]")) {
         throw "Refusing to modify analytics rule '$ExpectedId': provenance does not match."
     }
 }
@@ -188,16 +206,31 @@ function Assert-OwnedRule {
 function Assert-OwnedSavedSearch {
     param($Resource, [string]$ExpectedName)
     $expectedCategory = "MCP Attack Detection Lab [Owner: $OwnerMarker]"
-    if ($Resource.name.Split('/')[-1] -ne $ExpectedName -or $Resource.properties.category -ne $expectedCategory) {
+    if ($Resource.name -isnot [string] -or $Resource.name.Split('/')[-1] -ne $ExpectedName -or
+        $Resource.properties.category -isnot [string] -or $Resource.properties.category -ne $expectedCategory) {
         throw "Refusing to modify saved search '$ExpectedName': provenance does not match."
     }
 }
 
 function Assert-OwnedWorkbook {
     param($Resource, [string]$ExpectedId)
-    if ($Resource.name -ne $ExpectedId -or $Resource.tags.owner -ne $OwnerMarker) {
+    if ($Resource.name -isnot [string] -or $Resource.name -ne $ExpectedId -or
+        $Resource.tags.owner -isnot [string] -or $Resource.tags.owner -ne $OwnerMarker) {
         throw "Refusing to modify workbook '$ExpectedId': provenance does not match."
     }
+}
+
+function Test-CleanupTarget {
+    param([Parameter(Mandatory)]$Target)
+    $resource = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $Target.Url, '--only-show-errors', '--output', 'json') -NotFoundIsNull
+    if ($null -eq $resource) { return $false }
+    switch ($Target.Kind) {
+        'analytics rule' { Assert-OwnedRule $resource $Target.Name }
+        'saved search'   { Assert-OwnedSavedSearch $resource $Target.Name }
+        'workbook'       { Assert-OwnedWorkbook $resource $Target.Name }
+        default          { throw 'Unknown cleanup target.' }
+    }
+    return $true
 }
 
 $account = Invoke-AzJson -Arguments @('account', 'show', '--only-show-errors', '--output', 'json')
@@ -225,34 +258,24 @@ if ($Destroy) {
     if (-not $state) {
         throw "Cleanup requires the exact ownership manifest: $StatePath"
     }
-    $targets = [System.Collections.Generic.List[string]]::new()
+    $targets = [System.Collections.Generic.List[object]]::new()
     foreach ($rule in $state.rules) {
-        $url = "$baseUri/alertRules/$($rule.id)?api-version=$RuleApiVersion"
-        $targets.Add($url)
-        $existing = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $url, '--only-show-errors', '--output', 'json') -NotFoundIsNull
-        if ($existing) {
-            Assert-OwnedRule -Resource $existing -ExpectedId $rule.id
-            Invoke-AzMutation -Arguments @('rest', '--method', 'delete', '--url', $url, '--only-show-errors', '--output', 'none') -Target $url -Action 'Delete exact owned analytics rule'
-        }
+        $targets.Add(@{ Kind='analytics rule'; Name=$rule.id
+            Url="$baseUri/alertRules/$($rule.id)?api-version=$RuleApiVersion" })
     }
-
     foreach ($search in $state.savedSearches) {
         $encodedName = [uri]::EscapeDataString([string]$search.name)
-        $url = "$workspaceId/savedSearches/$encodedName`?api-version=$SavedSearchApiVersion"
-        $targets.Add($url)
-        $existing = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $url, '--only-show-errors', '--output', 'json') -NotFoundIsNull
-        if ($existing) {
-            Assert-OwnedSavedSearch -Resource $existing -ExpectedName $search.name
-            Invoke-AzMutation -Arguments @('rest', '--method', 'delete', '--url', $url, '--only-show-errors', '--output', 'none') -Target $url -Action 'Delete exact owned saved search'
-        }
+        $targets.Add(@{ Kind='saved search'; Name=$search.name
+            Url="$workspaceId/savedSearches/$encodedName`?api-version=$SavedSearchApiVersion" })
     }
+    $targets.Add(@{ Kind='workbook'; Name=$state.workbook.id
+        Url="$($state.workbook.resourceId)?api-version=$WorkbookApiVersion" })
 
-    $workbookUrl = "$($state.workbook.resourceId)?api-version=$WorkbookApiVersion"
-    $targets.Add($workbookUrl)
-    $existingWorkbook = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $workbookUrl, '--only-show-errors', '--output', 'json') -NotFoundIsNull
-    if ($existingWorkbook) {
-        Assert-OwnedWorkbook -Resource $existingWorkbook -ExpectedId $state.workbook.id
-        Invoke-AzMutation -Arguments @('rest', '--method', 'delete', '--url', $workbookUrl, '--only-show-errors', '--output', 'none') -Target $workbookUrl -Action 'Delete exact owned workbook'
+    # Materialize the entire read-only inventory before prompting for any delete.
+    $owned = @($targets | Where-Object { Test-CleanupTarget $_ })
+    foreach ($target in $owned) {
+        Invoke-AzMutation -Arguments @('rest', '--method', 'delete', '--url', $target.Url, '--only-show-errors', '--output', 'none') `
+            -Target $target.Url -Action "Delete exact owned $($target.Kind)" -CleanupTarget $target
     }
 
     if ($WhatIfPreference) {
@@ -260,7 +283,7 @@ if ($Destroy) {
         return
     }
     foreach ($target in $targets) {
-        $remaining = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $target, '--only-show-errors', '--output', 'json') -NotFoundIsNull
+        $remaining = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url', $target.Url, '--only-show-errors', '--output', 'json') -NotFoundIsNull
         if ($null -ne $remaining) { throw 'Deletion unconfirmed. Ownership manifest retained.' }
     }
     if (-not $PSCmdlet.ShouldProcess($StatePath, 'Remove ownership manifest after exact cleanup')) {

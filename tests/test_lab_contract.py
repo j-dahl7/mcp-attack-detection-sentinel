@@ -1,5 +1,6 @@
 import json
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -19,6 +20,7 @@ class LabContractTests(unittest.TestCase):
         for path in rules:
             definition = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(definition["kind"], "Scheduled")
+            self.assertIs(definition["properties"]["enabled"], False)
             self.assertTrue(definition["properties"]["query"].strip())
         workbook = json.loads((ROOT / "workbook" / "mcp-security-posture.json").read_text(encoding="utf-8"))
         self.assertEqual(workbook["version"], "Notebook/1.0")
@@ -89,14 +91,25 @@ class LabContractTests(unittest.TestCase):
         self.assertIn("does not prove", README.replace("**", ""))
 
     def test_no_obvious_secret_or_subscription_literal(self):
-        source = "\n".join(
-            path.read_text(encoding="utf-8", errors="ignore")
-            for path in ROOT.rglob("*")
-            if path.is_file() and ".git" not in path.parts and "tests" not in path.parts
-        )
-        self.assertNotRegex(source, r"(?i)(client_secret|api_key|password)\s*[:=]\s*['\"][^<'\"$]{8,}")
-        guids = set(re.findall(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", source, re.I))
-        self.assertEqual(guids, set(), f"unexpected literal GUIDs: {sorted(guids)}")
+        tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "."], cwd=ROOT).decode().split("\0")
+        self.assertIn("README.md", tracked)
+        for name in tracked:
+            if not name or name.startswith("tests/"):
+                continue
+            source = (ROOT / name).read_text(encoding="utf-8", errors="ignore")
+            if re.search(r"(?i)(client_secret|api_key|password)\s*[:=]\s*['\"][^<'\"$]{8,}", source):
+                self.fail(f"Review possible secret in {name}")
+            if re.search(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", source, re.I):
+                self.fail(f"Review literal GUID in {name}")
+
+    def test_identity_chain_and_configuration_signal(self):
+        def props(rule):
+            return json.loads((ROOT / "analytics-rules" / rule).read_text())["properties"]
+        chain = props("mcp-identity-post-exploitation.json")["query"]
+        self.assertIn('tostring(ResultType) == "0" and isnotempty(ServicePrincipalId)', chain)
+        config = props("mcp-tool-definition-mutation.json")
+        self.assertIn("Configuration Write", config["displayName"])
+        self.assertNotIn("Properties = Properties_d", config["query"])
 
 
 class HuntingQueryIntegrityTests(unittest.TestCase):

@@ -1,6 +1,6 @@
 # MCP Attack Detection — Sentinel Research Lab
 
-Sentinel detection research for **MCP (Model Context Protocol) attack patterns**: unusual identity access after an MCP-related event, tool-definition mutation, cross-resource access, and possible post-exploitation behavior. The rules map to the [OWASP Top 10 for Agentic Applications (2026)](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/).
+Sentinel detection research for **MCP (Model Context Protocol) attack patterns**: unusual identity access after an MCP-related event, configuration writes with MCP naming hints, cross-resource access, and possible post-exploitation behavior. The rules map to the [OWASP Top 10 for Agentic Applications (2026)](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/).
 
 > **Publication status:** this repository does not currently have a published Nine Lives companion article and is intentionally not listed in the website's Labs catalog. It remains a standalone research fixture.
 
@@ -11,7 +11,7 @@ The CVE-2026-26118 rule is a behavior-based heuristic informed by the Azure MCP 
 | Resource | Type | OWASP Agentic |
 |----------|------|---------------|
 | LAB - MCP SSRF-Informed Identity Access Anomaly (CVE-2026-26118) | Behavioral analytics rule (High) | ASI03 |
-| LAB - MCP Tool Definition Mutation (Rug Pull Detection) | Analytics Rule (High) | ASI01, ASI04 |
+| LAB - MCP-Related Azure Configuration Write | Analytics Rule (Medium) | ASI01, ASI04 |
 | LAB - MCP Unusual Azure Activity by Caller | Analytics Rule (Medium) | ASI02, ASI03 |
 | LAB - Anomalous MCP Tool Invocation Spike | Analytics Rule (Medium) | ASI02 |
 | LAB - MCP Identity Post-Exploitation Chain | Analytics Rule (High) | ASI03 |
@@ -24,7 +24,7 @@ The CVE-2026-26118 rule is a behavior-based heuristic informed by the Azure MCP 
 |---|---|---|
 | Valid Accounts: Cloud | T1078.004 | Identity Access Anomaly, Post-Exploitation Chain |
 | Adversary-in-the-Middle | T1557 | Context for Inter-Agent Communications hunt; the query itself detects conditional-access gaps, not interception |
-| Supply Chain Compromise | T1195.002 | Tool Definition Mutation, Supply Chain |
+| Supply Chain Compromise | T1195.002 | Configuration Write, Supply Chain |
 | Data from Cloud Storage | T1530 | Unusual Azure Activity by Caller |
 | Unsecured Credentials | T1552 | Unusual Azure Activity by Caller, Post-Exploitation |
 | Cloud API | T1059.009 | Invocation Spike, Code Execution |
@@ -67,9 +67,13 @@ Only enable the rules after approving incident creation.
 - All rule and workbook IDs are deterministic and scoped to the exact workspace.
 - Deployment writes a local `.mcp-attack-detection-state.json` manifest before the first cloud mutation. Secure the checkout first. Unix sets mode 0600 before writing the contents. Windows inherits directory permissions.
 - Existing resources are preflighted before any write. The script refuses same-ID resources without the expected provenance and never adopts them without its manifest.
-- Analytics rules are deployed disabled unless `-EnableRules` is explicitly supplied.
+- The JSON files default to disabled. Analytics rules are deployed disabled unless `-EnableRules` is explicitly supplied.
 - `-WhatIf` performs the same reads and collision checks with zero writes.
-- Cleanup uses only exact IDs from the manifest, validates provenance again, and never searches by display-name prefix, category, or substring.
+- Cleanup preflights all 13 manifest targets before asking to delete any of them.
+  Each existing target gets a second ownership check after confirmation. A
+  conflicting resource or unreadable response stops cleanup. The manifest
+  remains until all targets have been checked for absence. Review partial
+  results before retrying.
 - Deployments made with an older version of this repository are not automatically adopted or deleted. Inventory those resources manually before using this version.
 
 ## Data Sources

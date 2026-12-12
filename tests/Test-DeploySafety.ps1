@@ -3,6 +3,7 @@
 $ErrorActionPreference = 'Stop'
 $SourceRoot = Split-Path -Parent $PSScriptRoot
 $Fixture = $null
+$global:McpCleanupCase = ''
 $global:McpLabMockCalls = [System.Collections.Generic.List[string]]::new()
 $global:McpLabForeignCollision = $false
 $global:McpLabReadCount = 0
@@ -22,6 +23,21 @@ function global:az {
     }
     if ($arguments[0] -eq 'rest' -and $arguments[2] -eq 'get') {
         $global:McpLabReadCount++
+        if ($global:McpCleanupCase) {
+            $global:LASTEXITCODE = 0
+            if ($global:McpCleanupCase -eq 'denied') {
+                $global:LASTEXITCODE = 1
+                return 'Forbidden: ResourceNotFound private-test-detail'
+            }
+            if ($global:McpLabReadCount -eq 1 -or ($global:McpCleanupCase -eq 'owned' -and $global:McpLabReadCount -eq 14)) {
+                $id = ($arguments[4] -split '[?]')[0].Split('/')[-1]
+                return (@{name=$id;properties=@{description="[Owner: $OwnerMarker]"}} | ConvertTo-Json)
+            }
+            if (($global:McpLabReadCount -eq 13 -and $global:McpCleanupCase -eq 'foreign-workbook') -or
+                ($global:McpLabReadCount -eq 14 -and $global:McpCleanupCase -eq 'drift')) {
+                return '{"name":"foreign","tags":{"owner":"changed"}}'
+            }
+        }
         if ($global:McpLabDelayedReadback -and $global:McpLabReadCount -gt 13) {
             $global:LASTEXITCODE = 0
             return '{"name":"pending"}'
@@ -34,6 +50,10 @@ function global:az {
         return 'ResourceNotFound'
     }
 
+    if ($arguments[2] -eq 'delete' -and $global:McpCleanupCase -eq 'owned' -and $global:McpLabReadCount -eq 14) {
+        $global:LASTEXITCODE = 0
+        return
+    }
     throw "Unexpected mutation or Azure CLI call in safety preview: $($arguments -join ' ')"
 }
 
@@ -100,6 +120,21 @@ try {
     & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -Destroy -WhatIf
     if ((Get-FileHash -LiteralPath $State).Hash -ne $before) { throw 'Preview changed fixture state.' }
     $global:McpLabReadCount = 0
+    foreach ($case in 'foreign-workbook','drift','denied') {
+        $global:McpLabReadCount = 0
+        $global:McpCleanupCase = $case
+        $message = ''
+        try { & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -Destroy -Confirm:$false }
+        catch { $message = $_.Exception.Message }
+        $expected = if ($case -eq 'denied') { 'Azure CLI read failed' } else { 'provenance does not match' }
+        if ($message -notmatch $expected -or $message -match 'private-test-detail' -or
+            ($global:McpLabMockCalls | Where-Object { $_ -match '--method delete' }) -or
+            (Get-FileHash -LiteralPath $State).Hash -ne $before) {
+            throw "Unsafe cleanup for $case."
+        }
+    }
+    $global:McpCleanupCase = ''
+    $global:McpLabReadCount = 0
     $global:McpLabDelayedReadback = $true
     $blocked = $false
     try { & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -Destroy -Confirm:$false }
@@ -109,6 +144,15 @@ try {
     $global:McpLabReadCount = 0
     & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -Destroy -Confirm:$false
     if ((Test-Path -LiteralPath $State) -or $global:McpLabReadCount -ne 26) { throw 'Expected two complete inventories.' }
+    $manifest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $State
+    $global:McpCleanupCase = 'owned'
+    $global:McpLabReadCount = 0
+    & $Deploy -ResourceGroup 'rg-test' -WorkspaceName 'law-test' -Destroy -Confirm:$false
+    if ((Test-Path -LiteralPath $State) -or $global:McpLabReadCount -ne 27 -or
+        @($global:McpLabMockCalls | Where-Object { $_ -match '--method delete' }).Count -ne 1) {
+        throw 'Expected two inventories and one final ownership check before a single deletion.'
+    }
+    $global:McpCleanupCase = ''
     foreach ($case in 'duplicate','workbook') {
         $bad = $manifest | ConvertTo-Json -Depth 12 | ConvertFrom-Json
         if ($case -eq 'duplicate') { $bad.rules[1].id = $bad.rules[0].id }
@@ -131,6 +175,6 @@ finally {
         Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Continue
     }
     Remove-Item -Path Function:\az -Force -ErrorAction SilentlyContinue
-    Remove-Variable -Name McpLabMockCalls -Scope Global -ErrorAction SilentlyContinue
+    Remove-Variable -Name McpLabMockCalls,McpCleanupCase -Scope Global -ErrorAction SilentlyContinue
     Remove-Variable -Name McpLabForeignCollision,McpLabDelayedReadback,McpLabReadCount -Scope Global -ErrorAction SilentlyContinue
 }
